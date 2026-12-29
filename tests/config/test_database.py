@@ -19,9 +19,10 @@
 #
 
 import yaml
+from parameterized import parameterized
 
-from synapse.config._base import RootConfig
-from synapse.config.database import DatabaseConfig
+from synapse.config._base import ConfigError, RootConfig
+from synapse.config.database import DatabaseConfig, DatabaseConnectionConfig
 
 from tests import unittest
 
@@ -40,3 +41,53 @@ class DatabaseConfigTestCase(unittest.TestCase):
         }
 
         self.assertEqual(conf["database"], expected_database_conf)
+
+    def test_sqlite_options(self) -> None:
+        """Sizes are parsed, and options which are not given are left out."""
+        config = DatabaseConnectionConfig(
+            "master",
+            {
+                "name": "sqlite3",
+                "sqlite_options": {
+                    "synchronous": "NORMAL",
+                    "cache_size": "64M",
+                    "journal_size_limit": 1000,
+                    "wal_autocheckpoint": None,
+                },
+            },
+        )
+        self.assertEqual(
+            config.config["sqlite_options"],
+            {
+                "synchronous": "NORMAL",
+                "cache_size": 64 * 1024 * 1024,
+                "journal_size_limit": 1000,
+            },
+        )
+
+    @parameterized.expand(
+        [
+            ("unknown_option", {"journal_mode": "OFF"}),
+            ("unsafe_synchronous", {"synchronous": "OFF"}),
+            ("sql", {"synchronous": "NORMAL; DROP TABLE events"}),
+            ("sql_in_size", {"journal_size_limit": "1; DROP TABLE events"}),
+            ("size_not_a_number", {"journal_size_limit": True}),
+            # `cache_size` is in bytes, unlike the PRAGMA.
+            ("cache_size_in_kib", {"cache_size": -64000}),
+            ("cache_size_in_pages", {"cache_size": 16000}),
+            ("checkpoints_disabled", {"wal_autocheckpoint": 0}),
+            ("not_a_mapping", ["synchronous"]),
+        ]
+    )
+    def test_invalid_sqlite_options(self, _name: str, options: object) -> None:
+        with self.assertRaises(ConfigError):
+            DatabaseConnectionConfig(
+                "master", {"name": "sqlite3", "sqlite_options": options}
+            )
+
+    def test_sqlite_options_rejected_for_postgres(self) -> None:
+        with self.assertRaises(ConfigError):
+            DatabaseConnectionConfig(
+                "master",
+                {"name": "psycopg2", "sqlite_options": {"synchronous": "NORMAL"}},
+            )

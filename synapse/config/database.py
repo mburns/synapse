@@ -22,10 +22,14 @@
 import argparse
 import logging
 import os
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import BeforeValidator, ConfigDict, Field, StrictInt, ValidationError
 
 from synapse.config._base import Config, ConfigError
+from synapse.config._util import ConfigByteSize
 from synapse.types import JsonDict
+from synapse.util.pydantic_models import ParseModel
 
 logger = logging.getLogger(__name__)
 
@@ -42,16 +46,40 @@ database:
 """
 
 
+class SqliteOptions(ParseModel):
+    """The `sqlite_options` section of a database config.
+
+    Each field is the name of a SQLite PRAGMA that is run on every new connection.
+    Fields which are left unset (`None`) keep SQLite's own default.
+    """
+
+    # Unlike most config, reject unknown fields: a misspelt option would otherwise
+    # silently have no effect.
+    model_config = ConfigDict(extra="forbid")
+
+    synchronous: Literal["NORMAL", "FULL"] | None = None
+    # In bytes, rather than in pages or negative KiB as the PRAGMA takes. The lower
+    # bound catches values which were written with the PRAGMA's units in mind.
+    cache_size: (
+        Annotated[StrictInt, BeforeValidator(Config.parse_size), Field(ge=1024 * 1024)]
+        | None
+    ) = None
+    # In pages. Zero would disable checkpoints and let the WAL grow forever.
+    wal_autocheckpoint: Annotated[int, Field(ge=1)] | None = None
+    journal_size_limit: ConfigByteSize | None = None
+
+
 class DatabaseConnectionConfig:
     """Contains the connection config for a particular database.
 
     Args:
         name: A label for the database, used for logging.
         db_config: The config for a particular database, as per `database`
-            section of main config. Has three fields: `name` for database
+            section of main config. Has four fields: `name` for database
             module name, `args` for the args to give to the database
-            connector, and optional `data_stores` that is a list of stores to
-            provision on this database (defaulting to all).
+            connector, optional `sqlite_options` (see `SqliteOptions`), and
+            optional `data_stores` that is a list of stores to provision on this
+            database (defaulting to all).
     """
 
     def __init__(self, name: str, db_config: dict):
@@ -64,6 +92,19 @@ class DatabaseConnectionConfig:
             db_config.setdefault("args", {}).update(
                 {"cp_min": 1, "cp_max": 1, "check_same_thread": False}
             )
+
+        sqlite_options = db_config.get("sqlite_options")
+        if sqlite_options is not None:
+            if db_engine != "sqlite3":
+                raise ConfigError(
+                    "'sqlite_options' can only be used with the 'sqlite3' database engine"
+                )
+            try:
+                db_config["sqlite_options"] = SqliteOptions.model_validate(
+                    sqlite_options
+                ).model_dump(exclude_none=True)
+            except (TypeError, ValidationError) as e:
+                raise ConfigError(f"Invalid 'sqlite_options': {e}") from e
 
         data_stores = db_config.get("data_stores")
         if data_stores is None:

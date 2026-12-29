@@ -55,6 +55,16 @@ class Sqlite3Engine(BaseDatabaseEngine[sqlite3.Connection, sqlite3.Cursor]):
             # back to bytes.
             sqlite3.register_adapter(bytearray, lambda array: bytes(array))
 
+        # PRAGMAs to run on each new connection. These have been validated by
+        # `DatabaseConnectionConfig`.
+        self._pragmas: dict[str, str | int] = dict(
+            database_config.get("sqlite_options") or {}
+        )
+        if "cache_size" in self._pragmas:
+            # Our config is in bytes, but SQLite takes either a number of pages or a
+            # negative number of KiB.
+            self._pragmas["cache_size"] = -(int(self._pragmas["cache_size"]) // 1024)
+
         # The current max state_group, or None if we haven't looked
         # in the DB yet.
         self._current_state_group_id = None
@@ -138,6 +148,10 @@ class Sqlite3Engine(BaseDatabaseEngine[sqlite3.Connection, sqlite3.Cursor]):
         # Enable WAL.
         # see https://www.sqlite.org/wal.html
         db_conn.execute("PRAGMA journal_mode = WAL;")
+
+        for name, value in self._pragmas.items():
+            db_conn.execute(f"PRAGMA {name} = {value};")
+
         db_conn.commit()
 
     def is_deadlock(self, error: Exception) -> bool:

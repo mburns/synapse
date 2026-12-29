@@ -1,0 +1,1 @@
+Add a [`sqlite_options`](https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html#database) section to the database config, to tune `synchronous`, `cache_size`, `wal_autocheckpoint` and `journal_size_limit` for SQLite databases.

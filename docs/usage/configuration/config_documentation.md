@@ -1532,12 +1532,34 @@ This setting has the following sub-options:
   * for [postgres](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS)
   * for [the connection pool](https://docs.twistedmatrix.com/en/stable/api/twisted.enterprise.adbapi.ConnectionPool.html#__init__)
 
+* `sqlite_options` (object): This option is specific to SQLite, and Synapse will refuse to start if it is set for a PostgreSQL database. It tunes the connection to the database, using the [SQLite PRAGMAs](https://www.sqlite.org/pragma.html) of the same name. Any setting which is left out keeps SQLite's default. See [SQLite performance](../../development/sqlite_performance.md) for measurements and recommendations.
+
+  This setting has the following sub-options:
+
+  * `synchronous` (string): `FULL` flushes every transaction to disk before it completes. `NORMAL` is faster as it only flushes when changes are copied from the write-ahead log into the database, but transactions that Synapse has already acknowledged can be lost if the machine loses power or its operating system crashes. The database is not corrupted by this, and nothing is lost if only Synapse crashes or is killed. Do not use `NORMAL` if the `state` data store is in a separate SQLite database (see [`databases`](#databases)), as the two databases could then end up inconsistent with each other. SQLite uses `FULL` unless it was built otherwise.
+
+  * `cache_size`: The maximum amount of memory to use for caching pages of the database. Must be at least `1M`. Note that this is a size in bytes, rather than a number of pages. SQLite uses about 2 MB unless it was built otherwise.
+
+  * `wal_autocheckpoint` (integer): The size, in database pages, that the write-ahead log has to reach before its contents are copied into the database. SQLite uses 1000 pages (about 4 MB) unless it was built otherwise.
+
+  * `journal_size_limit`: The write-ahead log file is truncated to this size when it is reused. This limits the disk space that stays in use after an unusually large transaction; it does not limit how large the write-ahead log can grow. SQLite does not truncate the file unless it was built otherwise.
+
 Example configurations:
 ```yaml
 database:
   name: sqlite3
   args:
     database: /path/to/homeserver.db
+```
+
+```yaml
+database:
+  name: sqlite3
+  args:
+    database: /path/to/homeserver.db
+  sqlite_options:
+    cache_size: 32M
+    journal_size_limit: 64M
 ```
 
 ```yaml
