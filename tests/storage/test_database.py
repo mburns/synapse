@@ -19,6 +19,7 @@
 #
 #
 
+import sqlite3
 from typing import Callable
 from unittest.mock import Mock, call, patch
 
@@ -36,8 +37,10 @@ from synapse.storage.database import (
     make_tuple_comparison_clause,
 )
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 
 from tests import unittest
+from tests.utils import USE_POSTGRES_FOR_TESTS
 
 
 class TupleComparisonClauseTestCase(unittest.TestCase):
@@ -140,6 +143,46 @@ class ExecuteScriptTestCase(unittest.HomeserverTestCase):
             ),
             "executescript is not leaving the script transaction open",
         )
+
+
+@unittest.skip_unless(not USE_POSTGRES_FOR_TESTS, "Requires SQLite")
+class OptimizeSqliteTestCase(unittest.HomeserverTestCase):
+    """SQLite needs to be told to collect statistics about the data."""
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.db_pool = hs.get_datastores().main.db_pool
+        if sqlite3.sqlite_version_info < (3, 46, 0):
+            self.skipTest("Older versions don't check all tables at the start")
+
+    def _get_tables_with_statistics(self) -> set[str]:
+        return set(
+            self.get_success(
+                self.db_pool.simple_select_onecol("sqlite_stat1", None, "tbl")
+            )
+        )
+
+    def test_statistics(self) -> None:
+        # At startup, we collect statistics about what is in the database already.
+        tables = self._get_tables_with_statistics()
+        self.assertIn("applied_schema_deltas", tables)
+        self.assertNotIn("user_ips", tables)
+
+        # Once a day, we do so for tables which we use and have since grown.
+        self.get_success(
+            self.db_pool.simple_insert_many(
+                "user_ips",
+                keys=("user_id", "access_token", "ip", "user_agent", "last_seen"),
+                values=[(f"@u{i}:test", f"t{i}", "::1", "", i) for i in range(100)],
+                desc="test_statistics",
+            )
+        )
+        self.get_success(
+            self.db_pool.simple_select_list(
+                "user_ips", {"user_id": "@u1:test"}, ["last_seen"]
+            )
+        )
+        self.reactor.advance(Duration(days=1).as_secs())
+        self.assertIn("user_ips", self._get_tables_with_statistics())
 
 
 @attr.s(slots=True, auto_attribs=True)

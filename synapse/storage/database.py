@@ -652,6 +652,44 @@ class DatabasePool:
             self._check_safe_to_upsert,
         )
 
+        if isinstance(self.engine, Sqlite3Engine):
+            # Unlike PostgreSQL, SQLite never collects statistics by itself. Without
+            # them it has to guess which index is best, and can pick one which makes
+            # it look at most of a table.
+            self._clock.call_later(
+                Duration(seconds=0),
+                self.hs.run_as_background_process,
+                "optimize_sqlite",
+                self._optimize_sqlite,
+                "PRAGMA optimize = 0x10002",
+            )
+            self._clock.looping_call(
+                self.hs.run_as_background_process,
+                Duration(days=1),
+                "optimize_sqlite",
+                self._optimize_sqlite,
+                "PRAGMA optimize",
+            )
+
+    async def _optimize_sqlite(self, pragma: str) -> None:
+        """Update SQLite's statistics for the tables which need it.
+
+        This follows the advice for long-lived connections at
+        https://www.sqlite.org/pragma.html#pragma_optimize: check all of the tables
+        once at the start, and then regularly check those that we have queried.
+
+        Args:
+            pragma: The form of `PRAGMA optimize` to run.
+        """
+
+        def _optimize_sqlite_txn(txn: LoggingTransaction) -> None:
+            # Bound the time this takes on large tables. SQLite 3.46 and later do this
+            # by themselves, with the same limit.
+            txn.execute("PRAGMA analysis_limit = 2000")
+            txn.execute(pragma)
+
+        await self.runInteraction("optimize_sqlite", _optimize_sqlite_txn)
+
     def stop_background_updates(self) -> None:
         """
         Stops the database from running any further background updates.
