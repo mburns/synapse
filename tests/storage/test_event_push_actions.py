@@ -30,7 +30,8 @@ from synapse.storage.databases.main.event_push_actions import NotifCounts
 from synapse.types import JsonDict
 from synapse.util.clock import Clock
 
-from tests.unittest import HomeserverTestCase
+from tests.unittest import HomeserverTestCase, skip_unless
+from tests.utils import USE_POSTGRES_FOR_TESTS
 
 
 class EventPushActionsStoreTestCase(HomeserverTestCase):
@@ -369,6 +370,26 @@ class EventPushActionsStoreTestCase(HomeserverTestCase):
         # Reading the surviving event clears the count entirely.
         _mark_read(cutoff_event_id)
         _assert_count(0)
+
+    @skip_unless(not USE_POSTGRES_FOR_TESTS, "Only SQLite had the wrong index")
+    def test_highlights_index_is_partial(self) -> None:
+        """Counting highlights must not look at all of the user's notifications."""
+        self.wait_for_background_updates()
+
+        indexes = dict(
+            self.get_success(
+                self.store.db_pool.simple_select_list(
+                    table="sqlite_master",
+                    keyvalues={"type": "index", "tbl_name": "event_push_actions"},
+                    retcols=["name", "sql"],
+                )
+            )
+        )
+        self.assertNotIn("event_push_actions_highlights_index", indexes)
+        self.assertRegex(
+            indexes["event_push_actions_highlights_partial_index"],
+            "WHERE highlight=1$",
+        )
 
     def test_count_aggregation_receipt_before_first_rotation(self) -> None:
         """
