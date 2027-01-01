@@ -42,7 +42,21 @@ database:
     #synchronous: NORMAL
 ```
 
-With Synapse stopped, running `ANALYZE;` on the database once is also worth trying.
+## Query planner statistics
+
+SQLite chooses an index from statistics about the data, which it only collects when told
+to. Synapse does this by itself, with
+[`PRAGMA optimize`](https://www.sqlite.org/pragma.html#pragma_optimize): for all tables
+when it starts, and once a day for the tables it has used since. Nothing has to be
+configured.
+
+* This only updates tables without statistics, or which have grown or shrunk a lot.
+* The first time, it took 1.0 to 1.4 seconds for a 1.2 GB database in memory, and about 6
+  seconds for one on a laptop's SSD. Other queries have to wait while it runs. Later starts
+  took a few milliseconds. It reads a limited number of rows per index, so this should not
+  become much longer for larger databases, but that was not measured.
+* With SQLite before 3.46, `PRAGMA optimize` cannot check all tables at the start. The
+  first statistics are then collected after a day.
 
 ## Settings
 
@@ -62,14 +76,11 @@ about whether it was better or worse.
 | `timeout` (`busy_timeout`) | `args`, already possible | Not measured. It has no effect unless another process uses the database, and defaults to 5 seconds | |
 | `isolation_level: IMMEDIATE` | `args`, already possible | Not measured. There is nobody to compete with for the write lock on a single connection | |
 | `caches.global_factor` x4 | [`caches`](../usage/configuration/config_documentation.md#caches), already possible | No difference: this workload mostly reads things for the first time | Memory |
-| `ANALYZE` | Stored in the file; run it offline | Read calls -33% [-35, -18]; CPU time -9% [-27, -1] | The statistics become outdated as the database grows |
+| `ANALYZE` | Not needed, see [above](#query-planner-statistics) | Read calls -33% [-35, -18]; CPU time -9% [-27, -1] | The statistics become outdated as the database grows |
 | `page_size` (16 KB) | Stored in the file; needs `VACUUM` outside of WAL mode | Read calls -27% [-29, -17], but bytes written +30% [+28, +56] | `VACUUM` rewrites the whole file |
 | `auto_vacuum` | Stored in the file; needs `VACUUM` | Not measured | `synapse_port_db` refuses to run, as this changes rowids |
 | `state` store in a second file | `databases`, but only supported for PostgreSQL | Time of SQL when reading +66% [+25, +139], as two threads compete. Writes: no difference | Must not be combined with `NORMAL`, see below |
 | `cp_max` above 1 | Overridden by Synapse | Not measured, as it is [not safe](#why-there-is-only-one-connection) | Silent data loss |
-
-[`PRAGMA optimize`](https://www.sqlite.org/pragma.html#pragma_optimize) is SQLite's
-recommended way to run `ANALYZE`, but only `ANALYZE` was measured.
 
 ### Where the time goes
 
@@ -242,7 +253,7 @@ documentation and the measurements above.
 | A journal size limit does not cap a log which is still in use | Confirmed by the documentation |
 | Keep `synchronous=NORMAL` out of the primary results | Followed: it is not the default, and its results are listed separately |
 | Batch more events in each transaction | Unlikely to help much when sending. Synapse already merges the events waiting for the same room, up to 100 per transaction, and 9 of the 10 commits are for something else |
-| Add or remove indexes | Not tested. `ANALYZE` suggests that better query plans are possible |
+| Add or remove indexes | One was wrong and has been replaced: the index for counting highlights covered all push actions |
 | Change how often full state is stored | Not tested. Chains of state groups are normally kept below 100 deltas |
 | Keep events and state in one database | Confirmed: SQLite [does not commit atomically](https://www.sqlite.org/lang_attach.html) across files in WAL mode |
 | Long paired runs, a 24-hour soak, fault injection, and tests of upgrading and porting | Not done |
