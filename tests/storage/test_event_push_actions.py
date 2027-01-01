@@ -370,6 +370,73 @@ class EventPushActionsStoreTestCase(HomeserverTestCase):
         _mark_read(cutoff_event_id)
         _assert_count(0)
 
+    def test_receipts_with_many_push_actions_are_split(self) -> None:
+        """
+        Receipts which clear many push actions are spread over several transactions,
+        without skipping any of them.
+        """
+        user_id, token, other_id, other_token, _ = self._create_users_and_room()
+        self.store._receipts_max_deleted_push_actions = 2
+
+        # Read everything in three rooms, each with three notifications.
+        room_ids = []
+        for _ in range(3):
+            room_id = self.helper.create_room_as(user_id, tok=token)
+            self.helper.join(room_id, other_id, tok=other_token)
+            room_ids.append(room_id)
+            for _ in range(3):
+                event_id = self.helper.send(room_id, tok=other_token)["event_id"]
+            self.get_success(
+                self.store.insert_receipt(
+                    room_id,
+                    "m.read",
+                    user_id=user_id,
+                    event_ids=[event_id],
+                    thread_id=None,
+                    data={},
+                )
+            )
+
+        def _rooms_with_push_actions() -> set[str]:
+            rows = self.get_success(
+                self.store.db_pool.simple_select_onecol(
+                    "event_push_actions", {"user_id": user_id}, "room_id"
+                )
+            )
+            return set(rows) & set(room_ids)
+
+        def _handle_receipts() -> bool:
+            return self.get_success(
+                self.store.db_pool.runInteraction(
+                    "handle_receipts", self.store._handle_new_receipts_for_notifs_txn
+                )
+            )
+
+        self.assertEqual(_rooms_with_push_actions(), set(room_ids))
+
+        # Each receipt is over the limit by itself.
+        self.assertFalse(_handle_receipts())
+        self.assertEqual(_rooms_with_push_actions(), set(room_ids[1:]))
+        self.assertFalse(_handle_receipts())
+        self.assertEqual(_rooms_with_push_actions(), set(room_ids[2:]))
+        self.assertTrue(_handle_receipts())
+        self.assertEqual(_rooms_with_push_actions(), set())
+
+        # A new notification is the only one that counts.
+        self.helper.send(room_ids[0], tok=other_token)
+        self.get_success(self.store._rotate_notifs())
+        counts = self.get_success(
+            self.store.db_pool.runInteraction(
+                "get-aggregate-unread-counts",
+                self.store._get_unread_counts_by_room_for_user_txn,
+                user_id,
+            )
+        )
+        self.assertEqual(
+            [counts.get(room_id, 0) for room_id in room_ids],
+            [1, 0, 0],
+        )
+
     def test_count_aggregation_receipt_before_first_rotation(self) -> None:
         """
         Regression test: reading a highlight before the first rotation must not

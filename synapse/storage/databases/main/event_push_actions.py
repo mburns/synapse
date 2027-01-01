@@ -104,6 +104,7 @@ from synapse.storage.database import (
 )
 from synapse.storage.databases.main.receipts import ReceiptsWorkerStore
 from synapse.storage.databases.main.stream import StreamWorkerStore
+from synapse.storage.engines import Sqlite3Engine
 from synapse.types import JsonDict, StrCollection
 from synapse.util.caches.descriptors import cached
 from synapse.util.duration import Duration
@@ -277,6 +278,10 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
         )
 
         self._rotate_count = 10000
+
+        # How many push actions to delete for new receipts before we start a new
+        # transaction. A single receipt can go over this.
+        self._receipts_max_deleted_push_actions = 1000
         self._doing_notif_rotation = False
         if hs.config.worker.run_background_tasks:
             self.clock.looping_call(self._rotate_notifs, Duration(seconds=30))
@@ -1412,6 +1417,13 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
 
         limit = 100
 
+        highlight_column = "highlight"
+        if isinstance(self.database_engine, Sqlite3Engine):
+            # Without good statistics, SQLite prefers the index on `highlight = 0` and
+            # `stream_ordering`, and so looks at nearly every push action on the
+            # server. The `+` rules out that index.
+            highlight_column = "+highlight"
+
         # The (inclusive) receipt stream ID that was previously processed..
         min_receipts_stream_id = self.db_pool.simple_select_one_onecol_txn(
             txn,
@@ -1453,11 +1465,31 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
         )
         rows = cast(list[tuple[int, str, str, str | None, int]], txn.fetchall())
 
+        # We always update `event_push_summary_last_receipt_stream_id` to
+        # ensure that we don't rescan the same receipts for remote users.
+        caught_up = len(rows) < limit
+        receipts_last_processed_stream_id = max_receipts_stream_id
+        if not caught_up:
+            # If we pulled out a limited number of rows we only update the
+            # position to the last receipt we processed, so we continue
+            # processing the rest next iteration.
+            receipts_last_processed_stream_id = rows[-1][0]
+
+        deleted_push_actions = 0
+
         # For each new read receipt we delete push actions from before it and
         # recalculate the summary.
         #
         # Care must be taken of whether it is a threaded or unthreaded receipt.
-        for _, room_id, user_id, thread_id, stream_ordering in rows:
+        for receipt_stream_id, room_id, user_id, thread_id, stream_ordering in rows:
+            if deleted_push_actions >= self._receipts_max_deleted_push_actions:
+                # Leave this receipt and those after it for the next transaction, so
+                # that we don't block others for long. This matters most on SQLite,
+                # where everything shares a single connection.
+                caught_up = False
+                receipts_last_processed_stream_id = receipt_stream_id - 1
+                break
+
             # Only handle our own read receipts.
             if not self.hs.is_mine_id(user_id):
                 continue
@@ -1476,11 +1508,12 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
                 WHERE room_id = ?
                     AND user_id = ?
                     AND stream_ordering <= ?
-                    AND highlight = 0
+                    AND {highlight_column} = 0
                     {thread_clause}
                 """,
                 (room_id, user_id, stream_ordering, *thread_args),
             )
+            deleted_push_actions += txn.rowcount
 
             # Fetch the notification counts between the stream ordering of the
             # latest receipt and what was previously summarised.
@@ -1572,16 +1605,6 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
                 ],
             )
 
-        # We always update `event_push_summary_last_receipt_stream_id` to
-        # ensure that we don't rescan the same receipts for remote users.
-
-        receipts_last_processed_stream_id = max_receipts_stream_id
-        if len(rows) >= limit:
-            # If we pulled out a limited number of rows we only update the
-            # position to the last receipt we processed, so we continue
-            # processing the rest next iteration.
-            receipts_last_processed_stream_id = rows[-1][0]
-
         self.db_pool.simple_update_txn(
             txn,
             table="event_push_summary_last_receipt_stream_id",
@@ -1589,7 +1612,7 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
             updatevalues={"stream_id": receipts_last_processed_stream_id},
         )
 
-        return len(rows) < limit
+        return caught_up
 
     def _rotate_notifs_txn(self, txn: LoggingTransaction) -> bool:
         """Archives older notifications (from event_push_actions) into event_push_summary.
