@@ -1964,6 +1964,17 @@ class EventPushActionsStore(EventPushActionsWorkerStore):
             where_clause="highlight=1",
         )
 
+        # Only used on SQLite, where a schema delta recreated the index above without
+        # its condition.
+        self.db_pool.updates.register_background_index_update(
+            "event_push_actions_highlights_partial_index",
+            index_name="event_push_actions_highlights_partial_index",
+            table="event_push_actions",
+            columns=["user_id", "room_id", "topological_ordering", "stream_ordering"],
+            where_clause="highlight=1",
+            replaces_index="event_push_actions_highlights_index",
+        )
+
         # Add index to make deleting old push actions faster.
         self.db_pool.updates.register_background_index_update(
             "event_push_actions_stream_highlight_index",
