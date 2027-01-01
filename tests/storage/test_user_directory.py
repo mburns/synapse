@@ -32,6 +32,7 @@ from synapse.rest.client import login, register, room
 from synapse.server import HomeServer
 from synapse.storage import DataStore
 from synapse.storage.background_updates import _BackgroundUpdateHandler
+from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.main.user_directory import (
     _parse_words_with_icu,
 )
@@ -41,7 +42,8 @@ from synapse.util.clock import Clock
 
 from tests.server import ThreadedMemoryReactorClock
 from tests.test_utils.event_injection import inject_member_event
-from tests.unittest import HomeserverTestCase, override_config
+from tests.unittest import HomeserverTestCase, override_config, skip_unless
+from tests.utils import USE_POSTGRES_FOR_TESTS
 
 ALICE = "@alice:a"
 BOB = "@bob:b"
@@ -451,6 +453,50 @@ class UserDirectoryStoreTestCase(HomeserverTestCase):
         self.assertDictEqual(
             r["results"][0], {"user_id": BOB, "display_name": "bob", "avatar_url": None}
         )
+
+    def test_update_and_remove_from_search(self) -> None:
+        """Updating or removing a user only changes that user's search entry."""
+        # These IDs are all the same words to the full-text index.
+        user_ids = ["@a_b:x.org", "@a-b:x.org", '@"a b":x.org', "@A.B:x.org"]
+
+        def _get_search_entries() -> list[str]:
+            return self.get_success(
+                self.store.db_pool.simple_select_onecol(
+                    "user_directory_search", None, "user_id"
+                )
+            )
+
+        others = _get_search_entries()
+        for name in ("first", "second"):
+            for user_id in user_ids:
+                self.get_success(
+                    self.store.update_profile_in_user_dir(user_id, name, None)
+                )
+        self.assertCountEqual(_get_search_entries(), others + user_ids)
+
+        self.get_success(self.store.remove_from_user_dir(user_ids[0]))
+        self.assertCountEqual(_get_search_entries(), others + user_ids[1:])
+
+    @skip_unless(not USE_POSTGRES_FOR_TESTS, "Only SQLite uses a full-text table")
+    def test_update_does_not_scan_search(self) -> None:
+        """Updating a user must not look at every user in the search table."""
+        plans: list[str] = []
+        execute_batch = LoggingTransaction.execute_batch
+
+        def _explain(txn: LoggingTransaction, sql: str, args: Any) -> None:
+            args = list(args)
+            if "user_directory_search" in sql:
+                txn.execute("EXPLAIN QUERY PLAN " + sql, args[0])
+                plans.extend(row[3] for row in txn.fetchall())
+            execute_batch(txn, sql, args)
+
+        with patch.object(LoggingTransaction, "execute_batch", _explain):
+            self.get_success(self.store.update_profile_in_user_dir(ALICE, "new", None))
+
+        # "INDEX 0" is a scan of the whole table, "INDEX 2" a full-text match on the
+        # first column.
+        self.assertIn("SCAN user_directory_search VIRTUAL TABLE INDEX 2:", plans)
+        self.assertNotIn("SCAN user_directory_search VIRTUAL TABLE INDEX 0:", plans)
 
     @override_config({"user_directory": {"search_all_users": True}})
     def test_search_user_dir_all_users(self) -> None:

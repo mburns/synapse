@@ -725,7 +725,7 @@ class UserDirectoryBackgroundUpdateStore(StateDeltasStore):
                 fetch=False,
             )
         elif isinstance(self.database_engine, Sqlite3Engine):
-            values = []
+            rows = []
             for p in profiles:
                 if p.display_name is not None:
                     index_display_name = _filter_text_for_index(p.display_name)
@@ -733,15 +733,11 @@ class UserDirectoryBackgroundUpdateStore(StateDeltasStore):
                 else:
                     value = p.user_id
 
-                values.append((value,))
+                rows.append((p.user_id, value))
 
-            self.db_pool.simple_upsert_many_txn(
-                txn,
-                table="user_directory_search",
-                key_names=("user_id",),
-                key_values=[(p.user_id,) for p in profiles],
-                value_names=("value",),
-                value_values=values,
+            _delete_from_user_dir_search_sqlite_txn(txn, [p.user_id for p in profiles])
+            txn.execute_batch(
+                "INSERT INTO user_directory_search (user_id, value) VALUES (?, ?)", rows
             )
         else:
             # This should be unreachable.
@@ -867,9 +863,12 @@ class UserDirectoryStore(UserDirectoryBackgroundUpdateStore):
             self.db_pool.simple_delete_txn(
                 txn, table="user_directory", keyvalues={"user_id": user_id}
             )
-            self.db_pool.simple_delete_txn(
-                txn, table="user_directory_search", keyvalues={"user_id": user_id}
-            )
+            if isinstance(self.database_engine, Sqlite3Engine):
+                _delete_from_user_dir_search_sqlite_txn(txn, [user_id])
+            else:
+                self.db_pool.simple_delete_txn(
+                    txn, table="user_directory_search", keyvalues={"user_id": user_id}
+                )
             self.db_pool.simple_delete_txn(
                 txn, table="users_in_public_rooms", keyvalues={"user_id": user_id}
             )
@@ -1191,6 +1190,27 @@ def _filter_text_for_index(text: str) -> str:
     # text = "".join([c for c in text if not unicodedata.combining(c)])
 
     return text
+
+
+def _delete_from_user_dir_search_sqlite_txn(
+    txn: LoggingTransaction, user_ids: Iterable[str]
+) -> None:
+    """Delete users from the `user_directory_search` table on SQLite.
+
+    Full-text tables can't have normal indexes, so `WHERE user_id = ?` by itself looks
+    at every user. Use the full-text index to find the few user IDs made of the same
+    words, and compare those.
+    """
+    txn.execute_batch(
+        """
+        DELETE FROM user_directory_search WHERE rowid IN (
+            SELECT rowid FROM user_directory_search
+            WHERE user_id MATCH ? AND user_id = ?
+        )
+        """,
+        # A phrase query. Quotes have no meaning in the indexed text.
+        [('"%s"' % (user_id.replace('"', " "),), user_id) for user_id in user_ids],
+    )
 
 
 def _parse_query_sqlite(search_term: str) -> str:

@@ -638,11 +638,6 @@ class DatabasePool:
         # A set of tables that are not safe to use native upserts in.
         self._unsafe_to_upsert_tables = set(UNIQUE_INDEX_BACKGROUND_UPDATES.keys())
 
-        # The user_directory_search table is unsafe to use native upserts
-        # on SQLite because the existing search table does not have an index.
-        if isinstance(self.engine, Sqlite3Engine):
-            self._unsafe_to_upsert_tables.add("user_directory_search")
-
         # Check ASAP (and then later, every 1s) to see if we have finished
         # background updates of tables that aren't safe to update.
         self._clock.call_later(
