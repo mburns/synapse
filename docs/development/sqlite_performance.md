@@ -242,7 +242,7 @@ documentation and the measurements above.
 | Synapse limits SQLite to one connection, and `cp_max` in the config cannot change that | Confirmed |
 | Enable WAL mode | Already done, on every new connection |
 | Reads wait for writes | Confirmed, see [above](#do-reads-queue-behind-writes) |
-| Add a pool of two readers | Not tested. The most it could save is given above |
+| Add a pool of two readers | Tested with a prototype, in 5 paired rounds. With 80 active users the median time to send fell from 1.0 to 0.6 seconds. With 40 users it rose from 65 to 158 ms, and was worse in all 5 rounds. It used more CPU time, as Python threads compete for one core. Not worth it |
 | Require the fix for the WAL-reset bug before using several connections | Confirmed |
 | Readers need an explicit transaction for a consistent view | Confirmed: without one, two `SELECT`s can see different data |
 | Page cache of 8 MB or 32 MB | Confirmed for read calls, not for CPU time |
@@ -253,7 +253,8 @@ documentation and the measurements above.
 | A journal size limit does not cap a log which is still in use | Confirmed by the documentation |
 | Keep `synchronous=NORMAL` out of the primary results | Followed: it is not the default, and its results are listed separately |
 | Batch more events in each transaction | Unlikely to help much when sending. Synapse already merges the events waiting for the same room, up to 100 per transaction, and 9 of the 10 commits are for something else |
-| Add or remove indexes | One was wrong and has been replaced: the index for counting highlights covered all push actions |
+| Add or remove indexes | Two changes to `event_push_actions`. The index for counting highlights covered all push actions. Two overlapping indexes were replaced by one that can count unread messages by itself: in 5 paired rounds, the median time to send fell from 289 to 65 ms with 40 active users, and from 3.6 to 1.0 seconds with 80 |
+| Look up users in the user directory's search table by index | Not proposed, but found when joining large rooms: each update looked at every user in the table. With 55,000 users, finding one took 7.8 ms, and takes 0.07 ms with the full-text index |
 | Change how often full state is stored | Not tested. Chains of state groups are normally kept below 100 deltas |
 | Keep events and state in one database | Confirmed: SQLite [does not commit atomically](https://www.sqlite.org/lang_attach.html) across files in WAL mode |
 | Long paired runs, a 24-hour soak, fault injection, and tests of upgrading and porting | Not done |
