@@ -319,6 +319,26 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
             self._background_drop_null_thread_id_indexes,
         )
 
+        # SQLite only: one index in place of two, which covers the unread counts.
+        self.db_pool.updates.register_background_index_update(
+            "event_push_actions_user_room_stream_index",
+            index_name="event_push_actions_user_room_stream",
+            table="event_push_actions",
+            columns=[
+                "user_id",
+                "room_id",
+                "stream_ordering",
+                "thread_id",
+                "notif",
+                "unread",
+            ],
+            replaces_index="event_push_actions_rm_tokens",
+        )
+        self.db_pool.updates.register_background_update_handler(
+            "event_push_actions_drop_room_id_user_id",
+            self._background_drop_room_id_user_id_index,
+        )
+
         # Add a room ID index to speed up room deletion
         self.db_pool.updates.register_background_index_update(
             "event_push_summary_index_room_id",
@@ -350,6 +370,24 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
         )
         await self.db_pool.updates._end_background_update(
             "event_push_drop_null_thread_id_indexes"
+        )
+        return 0
+
+    async def _background_drop_room_id_user_id_index(
+        self, progress: JsonDict, batch_size: int
+    ) -> int:
+        """
+        Drop the index made redundant by event_push_actions_user_room_stream.
+        """
+
+        def drop_room_id_user_id_index_txn(txn: LoggingTransaction) -> None:
+            txn.execute("DROP INDEX IF EXISTS event_push_actions_room_id_user_id")
+
+        await self.db_pool.runInteraction(
+            "drop_room_id_user_id_index", drop_room_id_user_id_index_txn
+        )
+        await self.db_pool.updates._end_background_update(
+            "event_push_actions_drop_room_id_user_id"
         )
         return 0
 

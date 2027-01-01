@@ -19,6 +19,8 @@
 #
 #
 
+from typing import Any
+from unittest.mock import patch
 
 from twisted.internet.testing import MemoryReactor
 
@@ -26,6 +28,7 @@ from synapse.api.constants import MAIN_TIMELINE, EventContentFields, RelationTyp
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
+from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.main.event_push_actions import NotifCounts
 from synapse.types import JsonDict
 from synapse.util.clock import Clock
@@ -457,6 +460,48 @@ class EventPushActionsStoreTestCase(HomeserverTestCase):
             indexes["event_push_actions_highlights_partial_index"],
             "WHERE highlight=1$",
         )
+
+    @skip_unless(not USE_POSTGRES_FOR_TESTS, "Only SQLite has the covering index")
+    def test_unread_counts_use_covering_index(self) -> None:
+        """Counting unread messages must not look up the row of each of them."""
+        self.wait_for_background_updates()
+        user_id, _, _, _, room_id = self._create_users_and_room()
+
+        plans: list[str] = []
+
+        execute = LoggingTransaction.execute
+
+        def _explain(txn: LoggingTransaction, sql: str, parameters: Any = ()) -> None:
+            execute(txn, "EXPLAIN QUERY PLAN " + sql, parameters)
+            plans.extend(row[3] for row in txn.fetchall())
+            execute(txn, sql, parameters)
+
+        def _get_plans(txn: LoggingTransaction) -> None:
+            with patch.object(LoggingTransaction, "execute", _explain):
+                self.store._get_unread_counts_by_pos_txn(txn, room_id, user_id, 0)
+
+        self.get_success(self.store.db_pool.runInteraction("plans", _get_plans))
+
+        lookups = [
+            plan
+            for plan in plans
+            if plan.startswith(("SEARCH event_push_actions ", "SEARCH ea "))
+            # Highlights have their own, much smaller index.
+            and "highlights" not in plan
+        ]
+        self.assertEqual(len(lookups), 2, plans)
+        for plan in lookups:
+            self.assertIn(
+                "USING COVERING INDEX event_push_actions_user_room_stream", plan
+            )
+
+        indexes = self.get_success(
+            self.store.db_pool.simple_select_onecol(
+                "sqlite_master", {"tbl_name": "event_push_actions"}, "name"
+            )
+        )
+        self.assertNotIn("event_push_actions_rm_tokens", indexes)
+        self.assertNotIn("event_push_actions_room_id_user_id", indexes)
 
     def test_count_aggregation_receipt_before_first_rotation(self) -> None:
         """
